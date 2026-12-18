@@ -1,0 +1,8 @@
+{
+  "name": "gold-brief-mjml",
+  "private": true,
+  "description": "Pinned MJML toolchain for rendering the email template",
+  "dependencies": {
+    "mjml": "4.15.3"
+  }
+}

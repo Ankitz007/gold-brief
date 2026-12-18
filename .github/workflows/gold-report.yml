@@ -1,0 +1,97 @@
+name: Gold report
+
+# Each run: scrape -> commit DB if changed -> send the report. Doing it in one job
+# means the report always sees the data this run just fetched.
+#
+# GitHub cron is UTC and runs are *targets*, not guarantees (delays are common):
+#   09:00 IST = 03:30 UTC (morning)    21:00 IST = 15:30 UTC (evening)
+# The slot is derived from the cron expression below; keep the two in sync.
+on:
+  schedule:
+    - cron: "30 3 * * *"
+    - cron: "30 15 * * *"
+  workflow_dispatch:
+    inputs:
+      slot:
+        description: Report slot (manual runs share the slot's daily Mailjet campaign, so they cannot double-send)
+        type: choice
+        options: [morning, evening]
+        default: morning
+      dry_run:
+        description: Render only, do not send
+        type: boolean
+        default: true
+      check_mail:
+        description: Validate Mailjet keys, sender and recipients (nothing is sent), then stop
+        type: boolean
+        default: false
+
+concurrency:
+  group: gold-report
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GOODRETURNS_CITY: ${{ vars.GOODRETURNS_CITY || 'mumbai' }}
+      GOODRETURNS_CITY_NAME: ${{ vars.GOODRETURNS_CITY_NAME || 'Mumbai' }}
+      GOODRETURNS_CITY_PAGE_URL: ${{ vars.GOODRETURNS_CITY_PAGE_URL || 'https://www.goodreturns.in/gold-rates/mumbai.html' }}
+      SLOT: ${{ github.event_name == 'workflow_dispatch' && inputs.slot || (github.event.schedule == '30 3 * * *' && 'morning' || 'evening') }}
+      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t gold-brief .
+      - name: Mailjet check (no email is sent)
+        if: github.event_name == 'workflow_dispatch' && inputs.check_mail
+        env:
+          MAILJET_API_KEY: ${{ secrets.MAILJET_API_KEY }}
+          MAILJET_API_SECRET: ${{ secrets.MAILJET_API_SECRET }}
+          EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+        run: |
+          docker run --rm -e MAILJET_API_KEY -e MAILJET_API_SECRET -e EMAIL_FROM -e EMAIL_TO \
+            gold-brief mail-check
+      - name: Scrape
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.check_mail) }}
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/data" \
+            -e GOODRETURNS_CITY -e GOODRETURNS_CITY_NAME -e GOODRETURNS_CITY_PAGE_URL \
+            gold-brief scrape
+      - name: Commit DB if changed
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.check_mail) }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add gold_prices.db
+          if git diff --cached --quiet; then
+            echo "No database changes to commit." | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            git commit -m "chore: update gold prices $(date -u +%Y-%m-%d)"
+            git push
+          fi
+      - name: Report
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.check_mail) }}
+        env:
+          MAILJET_API_KEY: ${{ secrets.MAILJET_API_KEY }}
+          MAILJET_API_SECRET: ${{ secrets.MAILJET_API_SECRET }}
+          EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+        run: |
+          args="--slot $SLOT"
+          [ "$DRY_RUN" = "true" ] && args="$args --dry-run"
+          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/data" -w /data \
+            -e GOODRETURNS_CITY -e GOODRETURNS_CITY_NAME -e GOODRETURNS_CITY_PAGE_URL \
+            -e MAILJET_API_KEY -e MAILJET_API_SECRET -e EMAIL_FROM -e EMAIL_TO \
+            gold-brief report $args
+      - name: Upload preview (dry runs only)
+        if: ${{ env.DRY_RUN == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.check_mail) }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: report-preview
+          path: out/

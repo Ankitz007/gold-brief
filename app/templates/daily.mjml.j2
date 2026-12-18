@@ -1,0 +1,82 @@
+<mjml>
+  <mj-head>
+    <mj-title>{{ subject }}</mj-title>
+    <mj-preview>24K {{ cur24 }} · 22K {{ cur22 }} per gram · {{ city_name }}</mj-preview>
+    <mj-attributes>
+      <mj-all font-family="Georgia, 'Times New Roman', serif" />
+      <mj-text color="#2B2B2B" font-size="14px" line-height="1.5" />
+    </mj-attributes>
+    <mj-style>
+      .num { font-family: 'Helvetica Neue', Arial, sans-serif; }
+    </mj-style>
+  </mj-head>
+  <mj-body background-color="#F3EFE4">
+    <mj-section background-color="#1F1F1F" padding="28px 24px 20px">
+      <mj-column>
+        <mj-text color="#C9A227" font-size="11px" letter-spacing="3px" padding-bottom="4px">{{ slot_label|upper }} REPORT</mj-text>
+        <mj-text color="#FFFDF7" font-size="30px" font-weight="bold" padding-top="0" padding-bottom="6px">The Gold Brief</mj-text>
+        <mj-text color="#CFC8B2" font-size="13px" padding-top="0">{{ city_name }} · {{ report_date }}<br />Generated {{ generated_at }} (Asia/Kolkata)</mj-text>
+      </mj-column>
+    </mj-section>
+
+    <mj-section background-color="#FFFDF7" padding="20px 10px 4px">
+      <mj-column width="50%" inner-background-color="#1F1F1F" inner-border-radius="8px" padding="0 6px 8px">
+        <mj-text align="center" color="#C9A227" font-size="11px" letter-spacing="2px" padding-bottom="0">24K GOLD</mj-text>
+        <mj-text align="center" color="#FFFDF7" font-size="30px" font-weight="bold" css-class="num" padding="4px 8px">{{ cur24 }}</mj-text>
+        <mj-text align="center" color="#CFC8B2" font-size="12px" padding-top="0">per gram · {{ as_of24 }}</mj-text>
+      </mj-column>
+      <mj-column width="50%" inner-background-color="#E9DFC0" inner-border-radius="8px" padding="0 6px 8px">
+        <mj-text align="center" color="#7A5C00" font-size="11px" letter-spacing="2px" padding-bottom="0">22K GOLD</mj-text>
+        <mj-text align="center" color="#2B2B2B" font-size="30px" font-weight="bold" css-class="num" padding="4px 8px">{{ cur22 }}</mj-text>
+        <mj-text align="center" color="#5C5C5C" font-size="12px" padding-top="0">per gram · {{ as_of22 }}</mj-text>
+      </mj-column>
+    </mj-section>
+
+    {% if stale_notice %}
+    <mj-section background-color="#FFFDF7" padding="12px 16px 0">
+      <mj-column background-color="#FCEFC7" border-radius="6px" padding="0">
+        <mj-text color="#7A4B00" font-size="13px" font-weight="bold" padding="10px 14px">&#9888; {{ stale_notice }}</mj-text>
+      </mj-column>
+    </mj-section>
+    {% endif %}
+
+    <mj-section background-color="#FFFDF7" padding="16px 24px 0">
+      <mj-column>
+        <mj-text font-size="16px" font-weight="bold" padding-bottom="6px">24K · last 30 days</mj-text>
+        <mj-image src="cid:{{ chart_cid }}" alt="24K gold price, last 30 days, INR per gram" padding="0" />
+      </mj-column>
+    </mj-section>
+
+    <mj-section background-color="#FFFDF7" padding="16px 24px 8px">
+      <mj-column>
+        <mj-text font-size="16px" font-weight="bold" padding-bottom="6px">24K price performance (INR per gram)</mj-text>
+        <mj-table css-class="num" font-size="13px" cellpadding="7" padding="0">
+          <tr style="border-bottom:2px solid #C9A227;text-align:right;color:#7A5C00;font-size:11px;">
+            <th style="text-align:left">Period</th><th>Change</th><th>%</th>
+          </tr>
+          {% for row in perf %}
+          <tr style="border-bottom:1px solid #E6E1D3;text-align:right;">
+            <td style="text-align:left;font-weight:bold">{{ row.label }}</td>
+            <td style="color:{{ row.color }}">{{ row.change }}</td>
+            <td style="color:{{ row.color }}">{{ row.pct }}</td>
+          </tr>
+          {% endfor %}
+        </mj-table>
+        {% if notes %}
+        <mj-text font-size="11px" color="#6B6B6B" padding-top="8px">
+          {% for n in notes %}{{ n }}<br />{% endfor %}
+        </mj-text>
+        {% endif %}
+      </mj-column>
+    </mj-section>
+
+    <mj-section background-color="#F3EFE4" padding="16px 24px 24px">
+      <mj-column>
+        <mj-text font-size="12px" color="#6B6B6B">
+          Gold price data sourced from <a href="{{ city_page_url }}" style="color:#7A5C00">Goodreturns.in</a> · {{ city_name }} · data as of {{ as_of24 }}.<br /><br />
+          Prices shown are indicative, source-reported rates. They may not reflect the final jewellery purchase price, which can include making charges, GST and other taxes.
+        </mj-text>
+      </mj-column>
+    </mj-section>
+  </mj-body>
+</mjml>

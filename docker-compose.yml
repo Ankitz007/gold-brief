@@ -1,0 +1,22 @@
+# Local use:
+#   docker compose run --rm scrape
+#   docker compose run --rm report --dry-run      (preview lands in ./out)
+#   docker compose run --rm report --slot morning
+x-app: &app
+  build: .
+  image: gold-brief:local
+  env_file: [{ path: .env, required: false }]
+  environment:
+    GOLD_DB_PATH: /data/gold_prices.db
+  volumes:
+    - ./:/data          # repo root, so gold_prices.db is read/written in place
+  working_dir: /data    # --dry-run writes ./out relative to here
+  user: "${UID:-10001}:${GID:-10001}"
+
+services:
+  scrape:
+    <<: *app
+    command: ["scrape"]
+  report:
+    <<: *app
+    command: ["report", "--dry-run"]
