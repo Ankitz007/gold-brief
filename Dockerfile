@@ -26,6 +26,7 @@ ENV PATH="/app/.venv/bin:$PATH" \
     TZ=Asia/Kolkata \
     HOME=/tmp \
     MPLCONFIGDIR=/tmp/mpl \
+    MJML_BIN=/app/node_modules/.bin/mjml \
     GOLD_DB_PATH=/data/gold_prices.db
 
 WORKDIR /app
