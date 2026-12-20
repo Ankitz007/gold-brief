@@ -250,3 +250,81 @@ def test_gmail_is_the_default_provider_when_none_is_configured(gmail_wire, tmp_p
     world = gmail_wire(s)
     assert runner.invoke(cli.app, ["report", "--slot", "morning"]).exit_code == 0
     assert [m["To"] for m in world["sent"]] == ["a@x.com"]
+
+
+# ---- cleanup-sent ----
+
+class FakeCleaner:
+    instances: list = []
+
+    def __init__(self, user, password):
+        self.user, self.password, self.calls = user, password, []
+        FakeCleaner.instances.append(self)
+
+    def run(self, **kw):
+        from datetime import UTC, datetime
+
+        from app.report.mailbox_cleanup import Candidate, CleanupResult
+        self.calls.append(kw)
+        found = [Candidate("1", "Gold Brief | Mumbai | 01 Dec 2026 | Morning Report", datetime(2026, 12, 1, 3, 30, tzinfo=UTC))]
+        return CleanupResult(found, len(found) if kw["apply"] else 0)
+
+
+@pytest.fixture
+def cleanup(monkeypatch):
+    FakeCleaner.instances = []
+    monkeypatch.setattr(cli, "GmailCleaner", FakeCleaner)
+
+    def install(s):
+        monkeypatch.setattr(cli, "get_settings", lambda: s)
+        return FakeCleaner.instances
+    return install
+
+
+def test_cleanup_sent_previews_by_default(cleanup, tmp_path):
+    inst = cleanup(gmail_settings(tmp_path))
+    result = runner.invoke(cli.app, ["cleanup-sent"])
+    assert result.exit_code == 0, result.output
+    assert "Gold Brief | Mumbai | 01 Dec 2026 | Morning Report" in result.output
+    assert inst[0].calls == [{"older_than_days": 7, "apply": False, "max_messages": 200}]
+
+
+def test_cleanup_sent_apply_and_options_are_passed_through(cleanup, tmp_path):
+    inst = cleanup(gmail_settings(tmp_path))
+    assert runner.invoke(cli.app, ["cleanup-sent", "--apply", "--older-than-days", "14", "--max", "50"]).exit_code == 0
+    assert inst[0].calls == [{"older_than_days": 14, "apply": True, "max_messages": 50}]
+    assert (inst[0].user, inst[0].password) == ("me@gmail.com", "abcd efgh ijkl mnop")
+
+
+def test_cleanup_sent_does_not_show_recipient_addresses_only_subject_and_time(cleanup, tmp_path):
+    cleanup(gmail_settings(tmp_path))
+    out = runner.invoke(cli.app, ["cleanup-sent"]).output
+    assert "@" not in out and "2026-12-01 09:00" in out  # IST timestamp
+
+
+def test_cleanup_sent_refuses_for_mailjet(cleanup, tmp_path):
+    inst = cleanup(gmail_settings(tmp_path, EMAIL_PROVIDER="mailjet"))
+    assert runner.invoke(cli.app, ["cleanup-sent", "--apply"]).exit_code == 1 and inst == []
+
+
+@pytest.mark.parametrize("env", [{"GMAIL_USER": ""}, {"GMAIL_APP_PASSWORD": ""}])
+def test_cleanup_sent_needs_gmail_credentials(cleanup, tmp_path, env):
+    inst = cleanup(gmail_settings(tmp_path, **env))
+    assert runner.invoke(cli.app, ["cleanup-sent"]).exit_code == 1 and inst == []
+
+
+def test_cleanup_sent_rejects_a_zero_or_negative_retention(cleanup, tmp_path):
+    cleanup(gmail_settings(tmp_path))
+    assert runner.invoke(cli.app, ["cleanup-sent", "--older-than-days", "0"]).exit_code != 0
+
+
+def test_cleanup_sent_failure_exits_nonzero(monkeypatch, tmp_path):
+    from app.report.mailbox_cleanup import CleanupError
+
+    class Boom:
+        def __init__(self, *a): ...
+        def run(self, **kw): raise CleanupError("Gmail rejected the IMAP login")
+
+    monkeypatch.setattr(cli, "GmailCleaner", Boom)
+    monkeypatch.setattr(cli, "get_settings", lambda: gmail_settings(tmp_path))
+    assert runner.invoke(cli.app, ["cleanup-sent", "--apply"]).exit_code == 1

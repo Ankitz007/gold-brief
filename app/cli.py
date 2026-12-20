@@ -15,6 +15,7 @@ from app.report.db_reader import IST, load_series, resolve_db
 from app.report.formatting import inr, pct
 from app.report.delivery_log import DeliveryLog
 from app.report.gmail import GmailSender
+from app.report.mailbox_cleanup import CleanupError, GmailCleaner
 from app.report.sender import BaseSender, MailjetSender, SendError, campaign_name
 from app.report.service import CHART_CID, SLOTS, build_report, default_slot
 from app.scrape.parser import ParseError, parse_history
@@ -186,3 +187,47 @@ def mail_check() -> None:
         log.error("%s check failed: %s", s.provider.capitalize(), exc)
         raise typer.Exit(1) from exc
     log.info("%s check passed for %d recipient(s); nothing was sent", s.provider.capitalize(), len(s.recipients))
+
+
+@app.command("cleanup-sent")
+def cleanup_sent(
+    older_than_days: Annotated[int, typer.Option(min=1, help="Only emails older than this many days")] = 7,
+    apply: Annotated[bool, typer.Option("--apply", help="Actually move them to Trash (default: preview only)")] = False,
+    max_messages: Annotated[int, typer.Option("--max", min=1, help="Refuse to touch more than this many")] = 200,
+) -> None:
+    """Move old Gold Brief emails from the Gmail account's Sent folder to Trash (recoverable for 30 days).
+
+    Preview by default; add --apply to do it. Gmail provider only. Only emails this app sent
+    (exact subject format or X-Gold-Brief header, from GMAIL_USER) are ever touched. This does not
+    affect the two-a-day cap, which is kept by deliveries.jsonl.
+    """
+    s = get_settings()
+    try:
+        provider = s.provider
+    except ValueError as exc:
+        log.error("%s", exc)
+        raise typer.Exit(1) from exc
+    if provider != "gmail":
+        log.error("cleanup-sent only applies to EMAIL_PROVIDER=gmail (Mailjet keeps no copy in your mailbox)")
+        raise typer.Exit(1)
+    if not (s.gmail_user and s.gmail_app_password):
+        log.error("cleanup-sent needs GMAIL_USER and GMAIL_APP_PASSWORD")
+        raise typer.Exit(1)
+
+    try:
+        result = GmailCleaner(s.gmail_user, s.gmail_app_password).run(
+            older_than_days=older_than_days, apply=apply, max_messages=max_messages)
+    except CleanupError as exc:
+        log.error("Cleanup failed: %s", exc)
+        raise typer.Exit(1) from exc
+
+    for c in result.matched:
+        typer.echo(f"  {c.sent_at.astimezone(IST):%Y-%m-%d %H:%M}  {c.subject}")
+    n = len(result.matched)
+    if not n:
+        log.info("Nothing to clean up: no Gold Brief emails older than %d day(s) in Sent", older_than_days)
+    elif apply:
+        log.info("Moved %d Gold Brief email(s) older than %d day(s) to Trash (recoverable for 30 days)",
+                 result.moved, older_than_days)
+    else:
+        log.info("Preview: %d email(s) would be moved to Trash. Nothing changed. Add --apply to do it", n)
