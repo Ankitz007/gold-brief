@@ -53,7 +53,9 @@ flowchart LR
         DB -->|"read-only"| R
     end
     GR -->|"token, then history"| P
-    SE -->|"campaign + dedup flag"| RS[["Mailjet API"]]
+    SE -->|"EMAIL_PROVIDER=mailjet<br/>campaign + dedup flag"| RS[["Mailjet API"]]
+    SE -->|"EMAIL_PROVIDER=gmail (default)<br/>SMTP + app password"| GM[["Gmail SMTP"]]
+    SE <-.->|"gmail only: sent-record"| DL[("deliveries.jsonl")]
     DB -.->|"raw file URL"| WEB["Browsers via sql.js-httpvfs"]
 ```
 
@@ -62,7 +64,7 @@ Two independent halves communicate **only through the SQLite file**:
 | Half | Command | Reads | Writes |
 | --- | --- | --- | --- |
 | Scrape | `python -m app scrape` | Goodreturns (network) | `gold_prices.db` |
-| Report | `python -m app report` | `gold_prices.db` | one email per recipient via Mailjet (or `out/` for `--dry-run`) |
+| Report | `python -m app report` | `gold_prices.db` | one email per recipient via Mailjet **or** Gmail SMTP, whichever `EMAIL_PROVIDER` selects (or `out/` for `--dry-run`) |
 
 That file is the contract between them. Neither half imports code from the other (`app/scrape/` and `app/report/` have no cross-imports except the report tests reusing the scrape store to build fixtures).
 
@@ -72,7 +74,7 @@ That file is the contract between them. Neither half imports code from the other
 | --- | --- |
 | **Correct money data** | `Decimal` everywhere, prices stored as text, strict parsing, fail-closed reports. |
 | **No infrastructure to run** | SQLite file in Git instead of Postgres; GitHub Actions cron instead of a server. |
-| **Safe to rerun** | Upsert, "write only when changed", Mailjet campaign de-duplication. |
+| **Safe to rerun** | Upsert, "write only when changed", Mailjet campaign de-duplication or the Gmail sent-record. |
 | **Portable** | One Docker image that works on GHA, a laptop, or a VPS. |
 | **Cheap** | No always-on compute, no hosted DB; Mailjet's free tier is enough for 2 mails a day (check current limits on their pricing page). |
 | **Maintainable** | Source-specific code isolated in one module; pure analytics; small functions with injectable dependencies. |
@@ -96,11 +98,13 @@ app/
     formatting.py      Indian-grouped ₹ amounts, signed percentages
     chart.py           24K 30-day PNG via matplotlib
     renderer.py        Jinja2 fills MJML template → MJML CLI → HTML; plain-text body
-    sender.py          Mailjet client: per-recipient sends, campaign de-duplication, safe retries
+    sender.py          BaseSender (per-recipient fan-out) + MailjetSender (campaign de-duplication)
+    gmail.py           GmailSender: smtplib, STARTTLS, app password, two-phase send
+    delivery_log.py    Gmail sent-record: append-only JSON Lines, hashed recipients
     service.py         build_report(): glues analytics + chart + rendering
   templates/
     daily.mjml.j2      The email layout (MJML + Jinja2)
-tests/                 96 tests, fixtures in tests/fixtures/
+tests/                 146 tests, fixtures in tests/fixtures/
 Dockerfile             Multi-stage image (Node/MJML + Python deps + runtime)
 docker-compose.yml     Local convenience wrapper
 .github/workflows/     gold-report.yml (scheduled pipeline), ci.yml (tests + image build)
@@ -338,17 +342,31 @@ It does no sending. `cli.py` decides whether to write a preview or send.
 
 "At most two emails per recipient per day" must hold despite: GitHub re-running or delaying jobs, humans clicking *Run workflow*, and network timeouts where we do not know whether the send succeeded. A normal design would use a database table of sent emails with a unique constraint. We have no database server, so the guarantee is delegated to the email provider.
 
-### 8.2 Why Mailjet, and what it needs
+### 8.2 Choosing a provider: Mailjet or Gmail SMTP
 
-The project originally used Resend. Resend only lets you send to arbitrary recipients from a domain you have verified with DNS records, and this deployment has no domain. Mailjet lets you validate **a single sender address** by clicking an activation link, so it works without a domain.
+`EMAIL_PROVIDER` selects **exactly one** provider (`gmail`, the default, or `mailjet`). Only the selected provider's variables are required; the other's are ignored. An unknown value is a configuration error. Both providers subclass `BaseSender` (`sender.py`), which owns the provider-independent part: one email per recipient, failure isolation, pacing and logging. Each subclass supplies only `_deliver_one` (send to one address) and `check` (validate configuration without sending). This is the **template method** pattern: the algorithm is fixed in the base class and the variable step is overridden.
+
+The project originally used Resend, which only lets you send to arbitrary recipients from a domain you have verified with DNS records. This deployment has no domain, so two domain-free options are supported:
+
+| | Mailjet | Gmail SMTP (default) |
+| --- | --- | --- |
+| Domain needed | No: validate one sender address by clicking an activation link | No |
+| Sender | Any validated address | Your Gmail address only (Gmail rewrites other From addresses) |
+| Spam risk with a `@gmail.com` sender | Higher: no SPF/DKIM alignment for that address | Low: Google sends it as your own account |
+| Duplicate protection | Provider-side: `DeduplicateCampaign` (see 8.4) | Our own sent-record, `deliveries.jsonl` (see 8.10) |
+| Ambiguous timeout | Retry with the same campaign; Mailjet de-duplicates | Cannot be retried safely: recorded as `uncertain`, a human decides |
+| Extra dependency | `httpx` (already used) | None (standard library `smtplib`) |
 
 Configuration (all environment variables or GitHub secrets):
 
-| Variable | Meaning |
-| --- | --- |
-| `MAILJET_API_KEY`, `MAILJET_API_SECRET` | REST API key pair, sent as HTTP Basic auth. Never logged and never in error messages. |
-| `EMAIL_FROM` | The validated sender, as `Name <address>` or `address`. Parsed by `parse_sender()` into the `From.Name` and `From.Email` fields. |
-| `EMAIL_TO` | The recipient list (below). |
+| Variable | Provider | Meaning |
+| --- | --- | --- |
+| `EMAIL_PROVIDER` | both | `gmail` or `mailjet`. Default `gmail`. |
+| `MAILJET_API_KEY`, `MAILJET_API_SECRET` | Mailjet | REST API key pair, sent as HTTP Basic auth. Never logged and never in error messages. |
+| `EMAIL_FROM` | Mailjet: required. Gmail: optional | Mailjet: the validated sender, `Name <address>` or `address`, parsed by `parse_sender()`. Gmail: may add a display name, but its address must equal `GMAIL_USER`. |
+| `GMAIL_USER`, `GMAIL_APP_PASSWORD` | Gmail | Your Gmail address and an app password (requires 2-Step Verification). Spaces in the password are ignored. |
+| `DELIVERY_LOG_PATH` | Gmail | Sent-record location. Default: `deliveries.jsonl` next to the database. |
+| `EMAIL_TO` | both | The recipient list (below). |
 
 ### 8.3 Recipients
 
@@ -425,9 +443,11 @@ sequenceDiagram
 
 ### 8.6 Verifying configuration without sending: `mail-check`
 
-`python -m app mail-check` (or the *check_mail* workflow input) sends every recipient a message in Mailjet's **SandboxMode**. Mailjet validates the whole payload, including credentials and the sender, and delivers nothing. It is how an operator confirms keys, the validated sender and the recipient list before the first real send.
+`python -m app mail-check` (or the *check_mail* workflow input) validates the selected provider without sending anything. **Mailjet:** every recipient gets a message in Mailjet's **SandboxMode**; Mailjet validates the whole payload, including credentials and the sender, and delivers nothing. It is how an operator confirms keys, the validated sender and the recipient list before the first real send. **Gmail:** connects, starts TLS, logs in with the app password and disconnects; no message is sent and no sent-record entry is written.
 
 ### 8.7 Fail fast
+
+*(Applies per provider; the text below describes Mailjet. For Gmail, the default provider, `GMAIL_USER`, `GMAIL_APP_PASSWORD` and `EMAIL_TO` are required, `EMAIL_FROM` must match `GMAIL_USER` if present, and `EMAIL_PROVIDER` must be valid.)*
 
 `report` (without `--dry-run`) checks email configuration **before** building the report: all four variables must be present and `EMAIL_FROM` and `EMAIL_TO` must parse. A typo therefore fails in milliseconds with a clear message, not after rendering. `--dry-run` needs no email configuration at all.
 
@@ -445,8 +465,50 @@ The workflow derives the slot from `github.event.schedule`; manual runs choose i
 ### 8.9 Layered protection against duplicates
 
 1. Workflow `concurrency` group: runs execute one at a time and are not cancelled.
-2. Campaign de-duplication: the provider-side guarantee.
+2. The provider-side or record-side guarantee: Mailjet's campaign de-duplication, or the Gmail sent-record (8.10).
 3. Fixed two-value slot vocabulary: even a bug cannot invent a third slot.
+
+### 8.10 The Gmail provider and its sent-record
+
+Gmail SMTP accepts whatever it is given: it has no campaign de-duplication and no idempotency key. The two-a-day cap therefore needs state of our own, and there is no database, so the state is a small file.
+
+**The record (`delivery_log.py`).** An append-only JSON Lines file, one entry per recipient per slot:
+
+```text
+{"campaign":"gold-brief-mumbai-2026-12-20-morning","recipient":"3f1c9a0b7d42","status":"sent","at":"2026-12-20T03:31:02Z","message_id":"<...@gmail.com>"}
+```
+
+- The key is the campaign name (`gold-brief-{city}-{IST date}-{slot}`, the same string Mailjet uses) plus a hash of the recipient. The latest entry for a key wins.
+- Recipients are stored as the first 12 hex characters of a SHA-256 of the lower-cased address, so the committed file holds no addresses.
+- Each entry is flushed and `fsync`ed **before the next recipient is attempted**, so a crash part-way cannot lose earlier sends. This is a small **write-ahead log**: durable, append-only, replayed on start. A truncated or garbage line is skipped with a warning, and the next write starts on a fresh line.
+- Statuses: `sent` (Gmail accepted the message) and `uncertain` (see below). A definitive failure writes **nothing**, so the next run simply tries again.
+
+**Sending in two phases (`gmail.py`).** The split exists to make ambiguity explicit:
+
+```mermaid
+flowchart TD
+    S["recipient, slot"] --> L{"sent-record says?"}
+    L -->|"sent"| AS["already-sent: skip, no connection made"]
+    L -->|"uncertain"| U{"--resend-uncertain?"}
+    U -->|"no"| UF["fail with an explanation:<br/>check inbox or Sent folder"]
+    U -->|"yes"| P1
+    L -->|"nothing"| P1["Phase 1: connect, STARTTLS, login"]
+    P1 -->|"network error"| RT["retry up to 3 times, backoff<br/>(nothing has been sent)"]
+    RT --> P1
+    P1 -->|"auth rejected or dropped at login"| AF["fail fast with app-password hint"]
+    P1 -->|"ok"| P2["Phase 2: submit the message"]
+    P2 -->|"Gmail refuses it"| DF["definite failure: not sent,<br/>nothing recorded, next run retries"]
+    P2 -->|"accepted"| OK["record sent, done"]
+    P2 -->|"connection lost or timeout"| UN["record uncertain, fail,<br/>NEVER auto-retry"]
+```
+
+- **Phase 1 is safe to retry** because nothing has left the machine. Gmail replies `535` to a wrong app password (clear hint, no retry). I also observed on the live service that for a `GMAIL_USER` that is not a Gmail account, Gmail **drops the connection at login instead of replying 535**; the sender remembers which step failed and, after the retries, gives the credentials hint instead of a vague "could not connect".
+- **Phase 2 is not safe to retry** if the connection dies: Gmail may have accepted the message just before. Retrying could send a duplicate, and nothing (unlike Mailjet) would stop it. So the sender records `uncertain`, the run exits non-zero, and later runs **refuse to resend** until a human looks at the inbox or the Gmail *Sent* folder and, if needed, runs with `--resend-uncertain`. That flag overrides `uncertain` entries only, never `sent` ones.
+- This is a deliberate **at-most-once** choice for the ambiguous case (the opposite of Mailjet's retry-with-de-duplication, which is effectively-once). For a twice-daily email, a rare manual decision beats a rare duplicate.
+
+**Where the record lives.** On GitHub, the workflow's *Commit sent-record (Gmail)* step commits `deliveries.jsonl` after the report step, with `if: always()` so sends made before a failure are still saved. Elsewhere it sits next to the database on the persistent volume. In both cases it must be present on the next run, or a rerun could resend.
+
+**Other Gmail details.** The From address must be the authenticated account, so `EMAIL_FROM` is optional and validated to equal `GMAIL_USER`. The message is `multipart/alternative` (plain text and HTML), with the chart as an inline `multipart/related` image referenced by the same `cid:` the template already uses. One SMTP connection is made per message, which is simple and robust for a handful of recipients. Pacing between recipients is 0 (Gmail needs none), while Mailjet keeps 0.6 s.
 
 ---
 
@@ -458,9 +520,9 @@ The workflow derives the slot from `github.event.schedule`; manual runs choose i
 | --- | --- | --- |
 | `scrape` | fetch, validate, upsert, log counts | `1` on token or parse errors |
 | `analytics` | print current prices and period changes | `1` if data is stale |
-| `daily [--slot S] [--dry-run]` | `scrape`, then `report` (stops if the scrape fails). The right command for local use, because `report` alone never fetches new data | as `scrape` or `report` |
-| `mail-check` | validate Mailjet keys, sender and recipients via SandboxMode; sends nothing | `1` if any check fails |
-| `report --slot S [--dry-run]` | build and send (or write preview to `out/`) | `1` on stale data, missing config, an invalid `EMAIL_TO`, or any recipient's delivery failing (after all recipients were attempted) |
+| `daily [--slot S] [--dry-run] [--resend-uncertain]` | `scrape`, then `report` (stops if the scrape fails). The right command for local use, because `report` alone never fetches new data | as `scrape` or `report` |
+| `mail-check` | validate the selected provider without sending (Mailjet: SandboxMode; Gmail: SMTP login only) | `1` if any check fails |
+| `report --slot S [--dry-run] [--resend-uncertain]` | build and send (or write preview to `out/`) | `1` on stale data, missing config, an invalid `EMAIL_TO`, or any recipient's delivery failing (after all recipients were attempted) |
 
 Commands exit non-zero on failure so schedulers and GitHub mark the run red. Logging is configured once; the `httpx` logger is lowered to WARNING because it would otherwise log request URLs, and the graph URL contains the token. This is a deliberate secret-hygiene step.
 
@@ -500,7 +562,7 @@ flowchart LR
 - `permissions: contents: write` is the least privilege needed to push the DB.
 - `timeout-minutes: 15` prevents a hung job running for six hours.
 - Containers run with `--user "$(id -u):$(id -g)"` and a bind mount so files created in `/data` have the runner's ownership and Git can commit them.
-- Secrets are injected only into the report step's environment.
+- Secrets are injected only into the steps that need them. With `EMAIL_PROVIDER=gmail` a further step commits `deliveries.jsonl` after the report (8.10).
 
 `ci.yml` runs tests and builds the image on pull requests and pushes.
 
@@ -537,7 +599,7 @@ The principle: *a missing email is recoverable; a confidently wrong financial em
 ### 10.3 Secrets and privacy
 
 - The Goodreturns token is held in memory only and never logged (including by `httpx`), stored or uploaded.
-- Email credentials come from environment secrets only, are not logged, and are absent from the image.
+- Email credentials (Mailjet keys, `GMAIL_APP_PASSWORD`) come from environment secrets only, are not logged, and are absent from the image. A test asserts the Gmail app password never appears in an error message.
 - Mailjet error text is reduced to its `ErrorCode` and `ErrorMessage` (at most three per message) and capped in length, and never includes the API key or secret (a test asserts this).
 
 ### 10.4 Money correctness
@@ -547,7 +609,7 @@ The principle: *a missing email is recoverable; a confidently wrong financial em
 
 ### 10.5 Testing strategy
 
-96 tests, all offline and deterministic:
+146 tests, all offline and deterministic:
 
 | Area | What is covered |
 | --- | --- |
@@ -557,11 +619,14 @@ The principle: *a missing email is recoverable; a confidently wrong financial em
 | Analytics | exact formulas, on-or-before selection, never uses future data, stale flag, `n/a` on short history, all five periods |
 | Formatting | Indian grouping, rounding, signs |
 | Report | full render (when MJML is installed), staleness blocks the report, chart is a valid PNG |
-| Sender | Basic auth, campaign and dedup flag in the payload, inline attachment, sandbox mode, retry with the same campaign after timeout/429/5xx, no retry on 400/401/403, Mailjet error codes surfaced, credentials never in errors, non-JSON and unexpected bodies rejected, assumed already-sent response; multiple recipients: separate private emails, failure isolation, partial-failure rerun, pacing |
-| CLI | per-recipient sends with the campaign name, non-zero exit after attempting everyone, fail-fast on missing or invalid email config, dry run needs no email config, `mail-check` uses sandbox |
-| Config | `EMAIL_TO` parsing: separators, JSON array, de-duplication, rejection of invalid addresses and bad JSON; `EMAIL_FROM` parsing (with and without a display name); Mailjet settings |
+| Mailjet sender | Basic auth, campaign and dedup flag in the payload, inline attachment, sandbox mode, retry with the same campaign after timeout/429/5xx, no retry on 400/401/403, Mailjet error codes surfaced, credentials never in errors, non-JSON and unexpected bodies rejected, assumed already-sent response; multiple recipients: separate private emails, failure isolation, partial-failure rerun, pacing |
+| Gmail sender | message structure (multipart/alternative, inline CID image, headers, display name), app password spaces stripped, wrong password fails fast without leaking it, connect errors retried with backoff, disconnect during login gives the credentials hint, refused message is a definite failure and retried next run, connection lost or timeout mid-send is `uncertain` and never retried, `check` sends nothing |
+| Sent-record | append and lookup, latest entry wins, persistence across instances, addresses hashed and case-insensitive, truncated or garbage lines tolerated, writes survive a mid-run failure |
+| Daily cap (Gmail) | already-sent skipped without connecting, evening still sends after morning, `uncertain` blocks until `--resend-uncertain`, that flag never overrides `sent`, partial failure then rerun sends only the missing recipient |
+| CLI | per-recipient sends with the campaign name, non-zero exit after attempting everyone, fail-fast on missing or invalid email config, dry run needs no email config, `mail-check` uses sandbox; provider selection (invalid name, per-provider required variables, the other provider's variables ignored), Gmail end-to-end through a fake SMTP server including rerun and `--resend-uncertain`, Gmail `mail-check` logs in only |
+| Config | `EMAIL_TO` parsing: separators, JSON array, de-duplication, rejection of invalid addresses and bad JSON; `EMAIL_FROM` parsing (with and without a display name); Mailjet settings; provider selection; Gmail `From` must equal `GMAIL_USER`; sent-record path default and override |
 
-Techniques: **dependency injection** (HTTP clients, clocks and sleep functions are parameters), `httpx.MockTransport` instead of a mocking library, and fixtures from real, sanitized responses. Not covered by automated tests: a real send through Mailjet (including what a de-duplicated repeat returns), inbox-versus-spam placement, and the visual appearance across email clients. Those need a manual check, and `mail-check` covers credential and sender validation.
+Techniques: **dependency injection** (HTTP clients, clocks and sleep functions are parameters), `httpx.MockTransport` for Mailjet and a scripted fake `smtplib.SMTP` (`tests/fake_smtp.py`) for Gmail instead of a mocking library, and fixtures from real, sanitized responses. Not covered by automated tests: a real send through Mailjet (including what a de-duplicated repeat returns) or Gmail, inbox-versus-spam placement, and the visual appearance across email clients. Those need a manual check, and `mail-check` covers credential and sender validation.
 
 ### 10.6 Observability
 
@@ -573,6 +638,10 @@ Structured, leveled log lines at each step (token fetch, rows parsed/inserted/up
 
 | Concept | Where it is used | Why it matters here |
 | --- | --- | --- |
+| **Strategy / template method** | `BaseSender` fan-out with `MailjetSender` and `GmailSender` overriding one step | Adding or switching a provider never touches the rest of the system; one provider active at a time. |
+| **Write-ahead, append-only log** | `delivery_log.py` (Gmail) | Durable per-recipient record, written before the next attempt, replayable and diff-able in Git. |
+| **At-most-once for ambiguous outcomes** | Gmail phase 2 failure → `uncertain`, no auto-retry | Prefers a rare human decision to a rare duplicate when nothing can de-duplicate. |
+| **Explicit state, two-phase operation** | Gmail connect/login (retry-safe) vs submit (not retry-safe) | Retries are allowed only where they cannot duplicate. |
 | **Idempotency** | Upsert in `store.py`; campaign de-duplication in `sender.py` | Reruns, retries and manual triggers become harmless. |
 | **Effectively-once delivery** (at-least-once + de-duplicating receiver) | Sender retries with the same campaign | Solves the timeout "did it send?" ambiguity. |
 | **Upsert / natural keys** | `UNIQUE(city, karat, observed_at, source)` | Duplicates are impossible, corrections overwrite. |
@@ -611,6 +680,9 @@ Structured, leveled log lines at each step (token fetch, rows parsed/inserted/up
 | Mailjet times out | Retried with the same campaign; no duplicates | If still failing, job fails; rerun is safe. |
 | One recipient's address is rejected or their send fails | The other recipients are still sent to; the job exits non-zero and logs the masked address | Fix the address, rerun the same slot: only the missing recipient is sent. |
 | Mailjet rejects the sender (`send-0008`) or credentials (`mj-0015`) | HTTP 4xx → immediate failure naming the code and message | Validate the sender address in Mailjet, or fix the keys. Use `mail-check` to confirm. |
+| Gmail rejects the login (535) or drops the connection at login | Fails fast with an app-password hint; the connection-drop case is retried 3 times first, then reported as a login problem | Use an app password, 2-Step Verification on, and a real Gmail `GMAIL_USER`. Use `mail-check`. |
+| Gmail connection lost while sending | Recipient recorded `uncertain`; no automatic retry; run exits non-zero; later runs refuse to resend | Check the inbox or Gmail Sent folder; if the email did not arrive, rerun with `--resend-uncertain`. |
+| `deliveries.jsonl` is not committed or not on the volume (Gmail) | The next run does not know about earlier sends and can resend | The workflow commits it with `always()`; elsewhere keep it on the persistent volume. |
 | Mail is delivered to spam | Not detectable by the app | Without your own domain there is no SPF/DKIM alignment; see limitation 2. |
 | `git push` fails (conflict, permissions) | Commit step fails; job is red; the report does not run | Fix permissions or rerun. |
 | Chart or MJML rendering fails | `RenderError` / exception; nothing sent | Fix the template; run `report --dry-run`. |
@@ -623,7 +695,7 @@ Structured, leveled log lines at each step (token fetch, rows parsed/inserted/up
 Being honest about the weak spots:
 
 1. **Repository growth.** Each data change commits a new version of a ~1 MB binary. Git stores deltas, but SQLite changes can touch several pages, so the `.git` directory will grow over time. I haven't measured the rate, so check `.git` size after a few weeks of real commits. Mitigations if it matters: periodically squash history, move the DB to a release asset or a separate `data` branch, or switch to a compact export format.
-2. **No own domain means weak sender authentication.** Without a domain there is no SPF/DKIM alignment for `EMAIL_FROM`. Mail from a free-mail address such as `@gmail.com` sent through a third party can be filtered to spam or rejected by the receiving provider. This is not fixable in code; a verified domain is the fix. Test with each recipient's provider.
+2. **No own domain means weak sender authentication (Mailjet).** Without a domain there is no SPF/DKIM alignment for `EMAIL_FROM`. Mail from a free-mail address such as `@gmail.com` sent through a third party can be filtered to spam or rejected by the receiving provider. This is not fixable in code; a verified domain is the fix. Test with each recipient's provider.
 3. **De-duplication behaviour is partly undocumented.** Mailjet documents `DeduplicateCampaign` but not what a blocked repeat returns, how long it remembers, or how it treats a request that timed out. The code assumes a blocked repeat is an HTTP 200 with nothing queued (see 8.4) and the README asks the operator to verify this once. A rerun after prices changed will not send updated prices for that slot; the cap beats freshness. Campaign names include the IST date, so a run delayed past midnight IST lands in the next day's campaign: a very late evening run could produce a message the next day in addition to that day's own slots (rare, needs a multi-hour GitHub delay).
 4. **Best-effort scheduling.** GitHub cron may start minutes to hours late and can skip runs under load. Emails are timely on average, not on the dot.
 5. **Single city per deployment.** The schema supports many cities, but the report and workflow are configured for one. Multi-city needs a loop in the CLI and per-city recipients (the recipient list itself is already a list).
@@ -631,6 +703,15 @@ Being honest about the weak spots:
 7. **GitHub-hosted reader requires a public repo** for `GOLD_DB_URL`; private repos need the file mounted or a token.
 8. **No visual regression testing** of the email in real clients (Outlook, Gmail, Apple Mail). Check a real send in each.
 9. **Historical data quality.** Early (2015) rows contain obviously corrupt values that are skipped; other old data is taken as the source reports it.
+
+Gmail-specific:
+
+10. **The cap rests on a file, not a service.** With Gmail, "two a day" holds only if `deliveries.jsonl` is present on the next run. If the workflow's commit step fails after emails were sent, a rerun can resend to those recipients. Mailjet's provider-side de-duplication does not have this gap (it has its own, see 3). Using the sent-record for Mailjet too was considered and left out to keep Mailjet unchanged.
+11. **Ambiguity needs a human.** A connection lost mid-send leaves a recipient `uncertain` and the run red until someone checks the inbox and, if needed, passes `--resend-uncertain`. This is deliberate (no duplicate), but it is manual.
+12. **No cross-process locking on the file.** Within GitHub the `concurrency` group serializes runs. On another server, two simultaneous runs could both read "nothing recorded" before either writes. Run one schedule per deployment.
+13. **A public repo exposes the hashes.** Addresses are not stored, but a short hash of a guessable address can be brute-forced. Use a private repository if recipient privacy matters.
+14. **Gmail account limits and policy.** A Gmail account has a daily sending cap (far above this use) and Google can require re-authentication or disable an app password; the symptom is the login error above. Sent messages also appear in the account's Sent folder.
+
 
 ## 14. Extending the system
 
@@ -642,5 +723,7 @@ Being honest about the weak spots:
 | Larger history or heavier queries | Move to Postgres or DuckDB; keep `store.py`'s interface and swap the implementation. This is the point where "static file as API" stops being the right fit. |
 | Per-recipient preferences (different cities, slots, opt-out) | A recipients table with those fields. Per-recipient de-duplication already exists in the provider; the store for preferences is where a real database becomes justified. |
 | Very large recipient lists (hundreds+) | Switch the per-recipient loop to Mailjet's bulk sending (several messages in one `Messages` array, each processed separately) or a queue; the current loop is sequential and paced, which is fine for a handful of addresses. |
+| Another email provider | Subclass `BaseSender` (`_deliver_one`, `check`), add it to `PROVIDERS` in `config.py` and to the factory in `cli._mail_sender`. Decide where its duplicate protection lives: provider-side, or reuse `DeliveryLog`. |
+| One duplicate-protection mechanism for all providers | Route Mailjet through `DeliveryLog` as well (check before send, record after). This removes the reliance on Mailjet's undocumented dedup response; it was left out so Mailjet behaviour stays unchanged. |
 | Alerts on big moves | Add a threshold check in `analytics.py` and a separate trigger and key namespace. |
 | Stronger delivery tracking | A small `deliveries` table (or committed JSON log) keyed by `(city, date, slot, recipient)` with status, so outcomes are visible without Mailjet's dashboard, and the cap no longer depends on provider behaviour. |

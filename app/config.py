@@ -10,6 +10,7 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 REPORT_TZ = "Asia/Kolkata"
+PROVIDERS = ("gmail", "mailjet")  # first = default
 _EMAIL_RE = re.compile(r"^[^@\s,;<>]+@[^@\s,;<>]+\.[^@\s,;<>]+$")
 _SPLIT_RE = re.compile(r"[,;\s]+")
 
@@ -76,6 +77,10 @@ class Settings(BaseSettings):
     # Email
     mailjet_api_key: str | None = Field(None, validation_alias="MAILJET_API_KEY")
     mailjet_api_secret: str | None = Field(None, validation_alias="MAILJET_API_SECRET")
+    gmail_user: str | None = Field(None, validation_alias="GMAIL_USER")
+    gmail_app_password: str | None = Field(None, validation_alias="GMAIL_APP_PASSWORD")
+    email_provider: str = Field("gmail", validation_alias="EMAIL_PROVIDER")
+    delivery_log_path: Path | None = Field(None, validation_alias="DELIVERY_LOG_PATH")
     email_from: str | None = Field(None, validation_alias="EMAIL_FROM")
     email_to: str | None = Field(None, validation_alias="EMAIL_TO")
 
@@ -84,8 +89,35 @@ class Settings(BaseSettings):
     max_reference_gap_days: int = Field(3, validation_alias="MAX_REFERENCE_GAP_DAYS")
 
     @property
+    def provider(self) -> str:
+        """The selected email provider ("gmail" by default, or "mailjet"); exactly one is ever used."""
+        value = (self.email_provider or "").strip().lower()
+        if value not in PROVIDERS:
+            raise ValueError(f"EMAIL_PROVIDER must be one of {', '.join(PROVIDERS)} (got {self.email_provider!r})")
+        return value
+
+    @property
     def sender(self) -> tuple[str, str]:
-        return parse_sender(self.email_from)
+        """(display name, address) used in From. For Gmail the address is always GMAIL_USER."""
+        if self.provider != "gmail":
+            return parse_sender(self.email_from)
+        user = (self.gmail_user or "").strip()
+        if not _EMAIL_RE.match(user):
+            raise ValueError("GMAIL_USER must be your Gmail address")
+        if not (self.email_from or "").strip():
+            return "", user
+        name, address = parse_sender(self.email_from)
+        if address.lower() != user.lower():
+            raise ValueError(
+                f"EMAIL_FROM address ({address}) must equal GMAIL_USER ({user}): Gmail rewrites any other "
+                "From address. Remove EMAIL_FROM, or use 'Name <GMAIL_USER>' to set a display name."
+            )
+        return name, user
+
+    @property
+    def delivery_log(self) -> Path:
+        """Where the Gmail sent-record lives (next to the database unless overridden)."""
+        return self.delivery_log_path or self.db_path.parent / "deliveries.jsonl"
 
     @property
     def recipients(self) -> list[str]:

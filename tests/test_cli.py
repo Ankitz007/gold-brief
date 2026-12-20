@@ -1,9 +1,11 @@
 import httpx
 import pytest
+from fake_smtp import FakeSMTP, new_world
 from typer.testing import CliRunner
 
 import app.cli as cli
 from app.config import Settings
+from app.report.gmail import GmailSender
 from app.report.sender import MailjetSender
 from app.report.service import Report
 
@@ -12,7 +14,7 @@ REPORT = Report("Subj", "<p>cid:gold-chart-24k</p>", "text", b"png", "2026-12-15
 
 
 def settings(**env):
-    base = {"MAILJET_API_KEY": "pub", "MAILJET_API_SECRET": "priv",
+    base = {"EMAIL_PROVIDER": "mailjet", "MAILJET_API_KEY": "pub", "MAILJET_API_SECRET": "priv",
             "EMAIL_FROM": "Gold Brief <me@gmail.com>", "EMAIL_TO": "a@x.com,b@y.org"}
     return Settings(_env_file=None, **{**base, **env})
 
@@ -126,3 +128,125 @@ def test_daily_scrapes_before_reporting_and_stops_if_scrape_fails(monkeypatch):
     monkeypatch.setattr(cli, "scrape", failing)
     assert runner.invoke(cli.app, ["daily", "--dry-run"]).exit_code == 1
     assert order == ["scrape-failed"]  # never reports on stale data after a failed scrape
+
+
+# ---- Gmail provider ----
+
+def gmail_settings(tmp_path, **env):
+    base = {"EMAIL_PROVIDER": "gmail", "GMAIL_USER": "me@gmail.com", "GMAIL_APP_PASSWORD": "abcd efgh ijkl mnop",
+            "EMAIL_FROM": "", "EMAIL_TO": "a@x.com,b@y.org", "DELIVERY_LOG_PATH": str(tmp_path / "deliveries.jsonl")}
+    return Settings(_env_file=None, **{**base, **env})
+
+
+@pytest.fixture
+def gmail_wire(monkeypatch):
+    """Patch settings/report building and route GmailSender to a fake SMTP server."""
+    def install(s, world=None):
+        world = world or new_world()
+        monkeypatch.setattr(cli, "get_settings", lambda: s)
+        monkeypatch.setattr(cli, "resolve_db", lambda _s: None)
+        monkeypatch.setattr(cli, "build_report", lambda *a, **k: REPORT)
+        monkeypatch.setattr(cli, "GmailSender", lambda user, pw, log, resend_uncertain=False: GmailSender(
+            user, pw, log, resend_uncertain=resend_uncertain, smtp_factory=lambda: FakeSMTP(world),
+            sleep=lambda _s: None, jitter=lambda: 0))
+        return world
+    return install
+
+
+def test_gmail_report_sends_one_private_email_per_recipient_and_records_them(gmail_wire, tmp_path):
+    world = gmail_wire(gmail_settings(tmp_path))
+    result = runner.invoke(cli.app, ["report", "--slot", "morning"])
+    assert result.exit_code == 0, result.output
+    assert [m["To"] for m in world["sent"]] == ["a@x.com", "b@y.org"]
+    assert all(m["From"] == "me@gmail.com" for m in world["sent"])
+    log_text = (tmp_path / "deliveries.jsonl").read_text()
+    assert log_text.count("\n") == 2 and "x.com" not in log_text and "y.org" not in log_text
+
+
+def test_gmail_rerun_of_the_same_slot_sends_nothing_more(gmail_wire, tmp_path, caplog):
+    world = gmail_wire(gmail_settings(tmp_path))
+    assert runner.invoke(cli.app, ["report", "--slot", "morning"]).exit_code == 0
+    assert runner.invoke(cli.app, ["report", "--slot", "morning"]).exit_code == 0
+    assert len(world["sent"]) == 2  # the daily cap held without any provider-side de-duplication
+    caplog.clear()
+    with caplog.at_level("INFO"):
+        runner.invoke(cli.app, ["report", "--slot", "morning"])
+    assert "already-sent" in caplog.text and "0 sent, 2 already sent" in caplog.text
+
+
+def test_gmail_uncertain_blocks_and_fails_until_resend_uncertain(gmail_wire, tmp_path):
+    import smtplib
+    world = new_world(send_errors=[smtplib.SMTPServerDisconnected("gone")])
+    gmail_wire(gmail_settings(tmp_path, EMAIL_TO="a@x.com"), world)
+    assert runner.invoke(cli.app, ["report", "--slot", "morning"]).exit_code == 1  # ends uncertain
+    blocked = runner.invoke(cli.app, ["report", "--slot", "morning"])
+    assert blocked.exit_code == 1 and world["sent"] == []  # not auto-resent, a human must decide
+    forced = runner.invoke(cli.app, ["report", "--slot", "morning", "--resend-uncertain"])
+    assert forced.exit_code == 0 and [m["To"] for m in world["sent"]] == ["a@x.com"]
+
+
+def test_gmail_needs_only_gmail_settings_not_mailjet_ones(gmail_wire, tmp_path):
+    world = gmail_wire(gmail_settings(tmp_path, MAILJET_API_KEY="", MAILJET_API_SECRET=""))
+    assert runner.invoke(cli.app, ["report", "--slot", "morning"]).exit_code == 0 and len(world["sent"]) == 2
+
+
+@pytest.mark.parametrize("env", [{"GMAIL_USER": ""}, {"GMAIL_APP_PASSWORD": ""}, {"EMAIL_TO": ""}])
+def test_gmail_fails_fast_when_its_settings_are_missing(gmail_wire, tmp_path, env):
+    world = gmail_wire(gmail_settings(tmp_path, **env))
+    assert runner.invoke(cli.app, ["report", "--slot", "morning"]).exit_code == 1
+    assert world["instances"] == []
+
+
+def test_gmail_from_address_must_match_the_gmail_user(gmail_wire, tmp_path):
+    world = gmail_wire(gmail_settings(tmp_path, EMAIL_FROM="Gold <someone-else@gmail.com>"))
+    assert runner.invoke(cli.app, ["report", "--slot", "morning"]).exit_code == 1
+    assert world["instances"] == []
+
+
+def test_invalid_provider_name_fails_fast(wire):
+    calls = wire(settings(EMAIL_PROVIDER="sendgrid"))
+    assert runner.invoke(cli.app, ["report", "--slot", "morning"]).exit_code == 1 and calls == []
+
+
+def test_gmail_dry_run_needs_no_credentials(gmail_wire, tmp_path):
+    world = gmail_wire(gmail_settings(tmp_path, GMAIL_USER="", GMAIL_APP_PASSWORD="", EMAIL_TO=""))
+    result = runner.invoke(cli.app, ["report", "--slot", "morning", "--dry-run", "--out", str(tmp_path)])
+    assert result.exit_code == 0 and world["instances"] == []
+
+
+def test_gmail_mail_check_logs_in_and_sends_nothing(gmail_wire, tmp_path):
+    world = gmail_wire(gmail_settings(tmp_path))
+    result = runner.invoke(cli.app, ["mail-check"])
+    assert result.exit_code == 0, result.output
+    assert len(world["logins"]) == 1 and world["sent"] == []
+    assert not (tmp_path / "deliveries.jsonl").exists()
+
+
+def test_gmail_mail_check_reports_login_failure(gmail_wire, tmp_path):
+    import smtplib
+    gmail_wire(gmail_settings(tmp_path), new_world(login_error=smtplib.SMTPAuthenticationError(535, b"bad")))
+    assert runner.invoke(cli.app, ["mail-check"]).exit_code == 1
+
+
+def test_daily_passes_resend_uncertain_through(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(cli, "scrape", lambda: None)
+    monkeypatch.setattr(cli, "report", lambda **kw: seen.update(kw))
+    runner.invoke(cli.app, ["daily", "--resend-uncertain", "--dry-run"])
+    assert seen["resend_uncertain"] is True
+
+
+def test_resend_uncertain_is_ignored_with_a_warning_for_mailjet(wire):
+    calls = wire(settings())
+    result = runner.invoke(cli.app, ["report", "--slot", "morning", "--resend-uncertain"])
+    assert result.exit_code == 0 and len(calls) == 2
+
+
+def test_gmail_is_the_default_provider_when_none_is_configured(gmail_wire, tmp_path):
+    """No EMAIL_PROVIDER and no Mailjet variables: Gmail is used."""
+    s = Settings(_env_file=None, GMAIL_USER="me@gmail.com", GMAIL_APP_PASSWORD="abcd efgh ijkl mnop",
+                 EMAIL_TO="a@x.com", DELIVERY_LOG_PATH=str(tmp_path / "d.jsonl"))
+    assert s.provider == "gmail"
+    world = gmail_wire(s)
+    assert runner.invoke(cli.app, ["report", "--slot", "morning"]).exit_code == 0
+    assert [m["To"] for m in world["sent"]] == ["a@x.com"]
