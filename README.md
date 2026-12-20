@@ -1,10 +1,10 @@
 # Gold Brief
 
-Scrapes gold prices from Goodreturns.in into a SQLite file committed to this repo (no database server), and emails a twice-daily report via Mailjet.
+Scrapes gold prices from Goodreturns.in into a SQLite file committed to this repo (no database server), and emails a twice-daily report via **Gmail SMTP** (default) or Mailjet.
 
 ```mermaid
 flowchart LR
-    G[("Goodreturns.in")] --> S[scrape] --> D[("gold_prices.db<br/>SQLite in Git")] --> R[report] --> E[["Mailjet"]]
+    G[("Goodreturns.in")] --> S[scrape] --> D[("gold_prices.db<br/>SQLite in Git")] --> R[report] --> E[["Mailjet or Gmail SMTP"]]
 ```
 
 - **Source:** Goodreturns `gold-graph-data` endpoint (`timeframe=ALL`). It returns 22K and 24K prices per gram, one point per IST day. The latest point matches the city page's current price. A fresh short-lived token is extracted from the city page on every run and is never logged or stored.
@@ -19,8 +19,9 @@ uv run python -m app scrape               # fetch history, upsert into the DB
 uv run python -m app daily --dry-run      # scrape THEN render (use this locally)
 uv run python -m app analytics            # print current prices and changes
 uv run python -m app report --dry-run     # writes out/report.html, report.txt, chart.png
-uv run python -m app mail-check           # validate Mailjet keys/sender/recipients, sends nothing
-uv run python -m app report --slot morning   # send (needs MAILJET_* env vars)
+uv run python -m app mail-check           # validate the selected provider's login/sender, sends nothing
+uv run python -m app report --slot morning   # send (needs the selected provider's env vars)
+uv run python -m app report --slot morning --resend-uncertain   # Gmail only, see below
 uv run pytest
 ```
 
@@ -34,6 +35,32 @@ docker run --rm -v "$PWD:/data" --env-file .env gold-brief report --slot evening
 ```
 
 `docker compose run --rm scrape` / `report` do the same with `.env` loaded.
+
+## Choosing an email provider
+
+Set `EMAIL_PROVIDER` to **`gmail`** (the default) or **`mailjet`**. Exactly one is used; only that provider's variables are needed.
+
+| | Gmail SMTP (default) | Mailjet |
+| --- | --- | --- |
+| Needs a domain | No | No (validate one sender address) |
+| Spam risk with a `@gmail.com` sender | Low (sent by Google as your account) | Higher (no SPF/DKIM alignment) |
+| Duplicate protection | A sent-record file (`deliveries.jsonl`) | Mailjet's campaign de-duplication |
+| Setup | Gmail address + app password | API key + secret, validate sender |
+| Limits | Gmail account sending limits (a daily cap applies; far above two emails a day) | Free-tier limits (check Mailjet) |
+
+## Gmail setup (once)
+
+1. Turn on **2-Step Verification** for the Google account.
+2. Create an **app password** at <https://myaccount.google.com/apppasswords> (16 characters; spaces are fine). Your normal password will not work.
+3. In `.env`: `EMAIL_PROVIDER=gmail`, `GMAIL_USER=you@gmail.com`, `GMAIL_APP_PASSWORD=...`, `EMAIL_TO=...`. `EMAIL_FROM` is optional; if set, its address must be exactly `GMAIL_USER` (Gmail rewrites any other From address). `Gold Brief <you@gmail.com>` just adds a display name.
+4. `uv run python -m app mail-check` logs in and disconnects. It **sends nothing**.
+5. `uv run python -m app report --slot morning` twice: the second run must log `already-sent` and deliver nothing. Sent copies also appear in your Gmail *Sent* folder.
+
+**How the two-a-day cap works with Gmail.** Gmail SMTP has no duplicate protection, so every successful send is written to `deliveries.jsonl` (one line per recipient per slot; recipients are stored only as a short hash, never as addresses). A recipient already marked `sent` for the slot is skipped. On GitHub the workflow commits this file back after each run (even if the run failed part-way). On another server keep it on the same volume as the database.
+
+**If the connection drops while sending**, Gmail may or may not have delivered the email. The app never retries that automatically (it could duplicate). The recipient is marked `uncertain`, the run exits non-zero, and later runs refuse to resend until you decide: check the recipient's inbox or your Gmail *Sent* folder, and if it did not arrive, run `report --slot <slot> --resend-uncertain`. That flag overrides `uncertain` entries only, never confirmed sends.
+
+If you use a **public** repository, `deliveries.jsonl` is public too. Addresses are hashed, but hashes of guessable addresses are weak protection; use a private repo if that matters.
 
 ## Mailjet setup (once)
 
@@ -51,9 +78,9 @@ You do **not** need a domain. Mailjet lets you validate a single sender address.
 ## GitHub Actions setup
 
 1. Push this repo to GitHub and give workflows write access (Settings → Actions → General → Workflow permissions).
-2. **Secrets:** `MAILJET_API_KEY`, `MAILJET_API_SECRET`, `EMAIL_FROM` (the validated sender), `EMAIL_TO` (one or more addresses, separated by commas, semicolons, spaces or newlines, or a JSON array; each person gets their own email, so recipients never see each other).
+2. **Variable:** `EMAIL_PROVIDER` (`gmail` or `mailjet`; defaults to `gmail`, so you can leave it unset). **Secrets** for Gmail (default): `GMAIL_USER`, `GMAIL_APP_PASSWORD` (`EMAIL_FROM` optional). **Secrets** for Mailjet: `MAILJET_API_KEY`, `MAILJET_API_SECRET`, `EMAIL_FROM` (the validated sender). **Both:** `EMAIL_TO` (one or more addresses, separated by commas, semicolons, spaces or newlines, or a JSON array; each person gets their own email, so recipients never see each other).
 3. **Optional variables** (to change city): `GOODRETURNS_CITY`, `GOODRETURNS_CITY_NAME`, `GOODRETURNS_CITY_PAGE_URL` (defaults to Mumbai). Use the slug from the city's Goodreturns URL.
-4. `gold-report.yml` runs scrape → commit DB → report in one job. Test it with *Run workflow*: tick **check_mail** to validate the secrets without sending anything, or leave the default dry run to get the rendered preview as an artifact.
+4. `gold-report.yml` runs scrape → commit DB → report in one job. Test it with *Run workflow*: tick **check_mail** to validate the selected provider's secrets without sending anything, or leave the default dry run to get the rendered preview as an artifact.
 
 **Changing the times:** edit the two `cron` lines in `gold-report.yml` and the `github.event.schedule == '30 3 * * *'` check that picks the slot. Cron is UTC, so IST minus 5:30 gives 09:00 IST = `30 3`, and 21:00 IST = `30 15`. GitHub often delays scheduled runs, so these are target times, not guaranteed delivery times.
 
@@ -62,6 +89,8 @@ You do **not** need a domain. Mailjet lets you validate a single sender address.
 Run the same image on any cron or systemd timer: `scrape` with a persistent `/data` volume, then `report --slot morning|evening`. Or, for a public repo, skip the local DB and set `GOLD_DB_URL=https://raw.githubusercontent.com/<owner>/<repo>/main/gold_prices.db` so `report` downloads it. Committing the DB back to Git is only done by the GitHub workflow.
 
 ## Two emails per day per recipient, no database
+
+*(Mailjet. For Gmail see the sent-record under **Gmail setup**.)*
 
 Each recipient gets a separate email. Every message carries Mailjet's `CustomCampaign = gold-brief-{city}-{IST date}-{slot}` and `DeduplicateCampaign = true`, which makes Mailjet itself refuse to email the same contact twice within that campaign. So a repeat or manual run of the same slot cannot send that person a second email, and a retry after a network timeout cannot duplicate. One recipient failing never blocks the others: the job still tries everyone, then exits non-zero. Rerunning the same slot is then safe, because recipients who already got the email are skipped. The workflow's `concurrency` group stops overlapping runs. Worst case: one email per recipient per slot, two per recipient per day.
 
@@ -83,4 +112,8 @@ The report aborts, and sends nothing, if the latest observation is older than `M
 - `mj-0015` or `mj-0001` (HTTP 401): wrong API key or secret, or the key is suspended. Check `MAILJET_API_KEY` and `MAILJET_API_SECRET`.
 - `mj-0013`: an address in `EMAIL_TO` is not a valid email.
 - `delivery state uncertain`: Mailjet could not be reached or kept failing. Rerunning the same slot is safe.
-- Emails land in spam: see the deliverability caveat under *Mailjet setup*.
+- Emails land in spam: see the deliverability caveat under *Mailjet setup*, or switch to Gmail.
+- Gmail: `Gmail rejected the login` / `closed the connection during login`: you need an **app password** (2-Step Verification on) and `GMAIL_USER` must be a Gmail or Google Workspace address.
+- Gmail: `EMAIL_FROM address (...) must equal GMAIL_USER`: remove `EMAIL_FROM`, or make its address the same as `GMAIL_USER`.
+- Gmail: `an earlier attempt for this slot ended in an unknown state`: the connection dropped mid-send. Check the inbox / Sent folder, then rerun with `--resend-uncertain` only if the email did not arrive.
+- Gmail sends the same slot again after a fresh clone: `deliveries.jsonl` was not pulled or committed. It must travel with the repo (GitHub) or the data volume (other servers).

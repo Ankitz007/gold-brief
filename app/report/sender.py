@@ -1,6 +1,9 @@
-"""Mailjet delivery (Send API v3.1) with campaign-based de-duplication.
+"""Email delivery: the shared per-recipient fan-out and the Mailjet provider.
 
-The "at most two emails per recipient per day" guarantee has no database behind it.
+Exactly one provider is used per deployment (EMAIL_PROVIDER). The Gmail provider lives in
+gmail.py; both share `BaseSender.send_to_each`.
+
+Mailjet's "at most two emails per recipient per day" guarantee has no database behind it.
 Each message carries `CustomCampaign = gold-brief-{city}-{IST date}-{slot}` and
 `DeduplicateCampaign = true`, so Mailjet itself refuses to email the same contact twice
 within that campaign. That also makes retries after an ambiguous timeout safe.
@@ -51,7 +54,41 @@ def mask(address: str) -> str:
     return f"{local[:1]}***@{domain}"
 
 
-class MailjetSender:
+class BaseSender:
+    """Provider-independent fan-out. Subclasses implement `_deliver_one` and `check`."""
+
+    default_pause = 0.6  # seconds between recipients
+    _sleep = staticmethod(time.sleep)
+
+    def send_to_each(self, *, recipients: list[str], pause: float | None = None, **message) -> DeliverySummary:
+        """One email per recipient: nobody sees the others, and one failure never blocks the rest.
+
+        Rerunning the same slot is safe: the provider-specific mechanism (Mailjet's campaign
+        de-duplication, or the Gmail sent-record) skips recipients who already got it.
+        """
+        pause = self.default_pause if pause is None else pause
+        results: dict[str, SendResult] = {}
+        failures: dict[str, str] = {}
+        for i, address in enumerate(recipients):
+            if i and pause:
+                self._sleep(pause)
+            try:
+                results[address] = self._deliver_one(address, **message)
+                log.info("Recipient %s: %s", mask(address), results[address].status)
+            except SendError as exc:
+                failures[address] = str(exc)
+                log.error("Recipient %s failed: %s", mask(address), exc)
+        return DeliverySummary(results, failures)
+
+    def _deliver_one(self, to: str, **message) -> SendResult:
+        raise NotImplementedError
+
+    def check(self, **kwargs) -> None:
+        """Validate credentials/sender WITHOUT sending anything; raise SendError on failure."""
+        raise NotImplementedError
+
+
+class MailjetSender(BaseSender):
     def __init__(self, api_key: str, api_secret: str, client: httpx.Client | None = None,
                  attempts: int = 3, sleep=time.sleep, jitter=random.random) -> None:
         self._auth = (api_key, api_secret)
@@ -60,25 +97,15 @@ class MailjetSender:
         self._sleep = sleep
         self._jitter = jitter
 
-    # -- fan-out -------------------------------------------------------
-    def send_to_each(self, *, recipients: list[str], pause: float = 0.6, **message) -> DeliverySummary:
-        """One email per recipient: nobody sees the others, and one failure never blocks the rest.
+    def _deliver_one(self, to: str, **message) -> SendResult:
+        return self.send(to=to, **message)
 
-        Rerunning the same slot is safe: recipients who already got it are skipped by
-        Mailjet's campaign de-duplication and only the missing ones are sent.
-        """
-        results: dict[str, SendResult] = {}
-        failures: dict[str, str] = {}
-        for i, address in enumerate(recipients):
-            if i:
-                self._sleep(pause)  # Mailjet doesn't publish limits; don't burst
-            try:
-                results[address] = self.send(to=address, **message)
-                log.info("Recipient %s: %s", mask(address), results[address].status)
-            except SendError as exc:
-                failures[address] = str(exc)
-                log.error("Recipient %s failed: %s", mask(address), exc)
-        return DeliverySummary(results, failures)
+    def check(self, *, recipients: list[str], from_email: str, from_name: str, chart_png: bytes) -> None:
+        """Mailjet SandboxMode: the whole payload is validated, nothing is delivered."""
+        for address in recipients:
+            self.send(from_email=from_email, from_name=from_name, to=address, subject="mail-check",
+                      html="<p>mail-check</p>", text="mail-check", chart_png=chart_png,
+                      chart_cid="check", campaign="gold-brief-mail-check", sandbox=True)
 
     # -- single message --------------------------------------------------
     def send(self, *, from_email: str, from_name: str, to: str, subject: str, html: str, text: str,
