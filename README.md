@@ -62,6 +62,24 @@ Set `EMAIL_PROVIDER` to **`gmail`** (the default) or **`mailjet`**. Exactly one 
 
 If you use a **public** repository, `deliveries.jsonl` is public too. Addresses are hashed, but hashes of guessable addresses are weak protection; use a private repo if that matters.
 
+## Cleaning up Sent emails (Gmail only)
+
+Every report leaves a copy in the sender account's *Sent* folder. `cleanup-sent` moves old Gold Brief copies to **Trash** (recoverable for 30 days, never a permanent delete), using the same app password over IMAP.
+
+```bash
+uv run python -m app cleanup-sent                       # preview: lists date + subject, changes nothing
+uv run python -m app cleanup-sent --apply               # move matches older than 7 days to Trash
+uv run python -m app cleanup-sent --older-than-days 14 --apply --max 200
+```
+
+- Only messages that look exactly like our reports (our subject format or `X-Gold-Brief` header, sent from `GMAIL_USER`) older than the cutoff are touched. Everything else in *Sent* is left alone.
+- It removes **only your account's copies**. Recipients keep theirs.
+- It does **not** affect the two-a-day cap, which uses `deliveries.jsonl`, not the mailbox.
+- If more than `--max` messages match, it refuses and changes nothing.
+- **Weekly job:** `.github/workflows/cleanup-sent.yml` runs Sundays 05:00 UTC and applies. *Run workflow* by hand previews unless you tick **apply**. It needs the same `GMAIL_USER` and `GMAIL_APP_PASSWORD` secrets.
+- **Restore:** open Gmail → Trash → move the message back.
+- **First use:** run the preview locally, check the list, then run the workflow manually with `apply` off, then on. Confirm old emails appear in Trash and recent ones stay in *Sent*.
+
 ## Mailjet setup (once)
 
 You do **not** need a domain. Mailjet lets you validate a single sender address.

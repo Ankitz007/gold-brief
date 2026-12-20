@@ -192,3 +192,9 @@ def test_records_survive_a_crash_after_some_recipients(tmp_path):
     assert not summary.ok
     reloaded = DeliveryLog(tmp_path / "d.jsonl")
     assert reloaded.status(C, "a@x.com") == SENT and reloaded.status(C, "b@y.org") == UNCERTAIN
+
+
+def test_message_carries_the_x_gold_brief_header_so_cleanup_can_recognise_it(tmp_path):
+    sender, world, *_ = make(tmp_path)
+    sender._deliver_one("a@x.com", **MSG)
+    assert world["sent"][0]["X-Gold-Brief"] == C

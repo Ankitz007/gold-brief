@@ -100,8 +100,10 @@ class GmailSender(BaseSender):
 
     # -- message ----------------------------------------------------------------------------
     def build_message(self, *, to: str, from_email: str, from_name: str, subject: str, html: str,
-                      text: str, chart_png: bytes, chart_cid: str) -> EmailMessage:
+                      text: str, chart_png: bytes, chart_cid: str, campaign: str = "") -> EmailMessage:
         msg = EmailMessage()
+        if campaign:
+            msg["X-Gold-Brief"] = campaign  # lets mailbox cleanup recognise our emails (mailbox_cleanup.py)
         msg["From"] = formataddr((from_name, from_email))
         msg["To"] = to
         msg["Subject"] = subject
@@ -127,7 +129,8 @@ class GmailSender(BaseSender):
                 "rerun with --resend-uncertain")
 
         msg = self.build_message(to=to, from_email=from_email, from_name=from_name, subject=subject,
-                                 html=html, text=text, chart_png=chart_png, chart_cid=chart_cid)
+                                 html=html, text=text, chart_png=chart_png, chart_cid=chart_cid,
+                                 campaign=campaign)
         smtp = self._open()
         try:
             try:

@@ -101,10 +101,11 @@ app/
     sender.py          BaseSender (per-recipient fan-out) + MailjetSender (campaign de-duplication)
     gmail.py           GmailSender: smtplib, STARTTLS, app password, two-phase send
     delivery_log.py    Gmail sent-record: append-only JSON Lines, hashed recipients
+    mailbox_cleanup.py Gmail IMAP cleanup: old report copies from Sent to Trash
     service.py         build_report(): glues analytics + chart + rendering
   templates/
     daily.mjml.j2      The email layout (MJML + Jinja2)
-tests/                 146 tests, fixtures in tests/fixtures/
+tests/                 179 tests, fixtures in tests/fixtures/
 Dockerfile             Multi-stage image (Node/MJML + Python deps + runtime)
 docker-compose.yml     Local convenience wrapper
 .github/workflows/     gold-report.yml (scheduled pipeline), ci.yml (tests + image build)
@@ -510,6 +511,36 @@ flowchart TD
 
 **Other Gmail details.** The From address must be the authenticated account, so `EMAIL_FROM` is optional and validated to equal `GMAIL_USER`. The message is `multipart/alternative` (plain text and HTML), with the chart as an inline `multipart/related` image referenced by the same `cid:` the template already uses. One SMTP connection is made per message, which is simple and robust for a handful of recipients. Pacing between recipients is 0 (Gmail needs none), while Mailjet keeps 0.6 s.
 
+### 8.11 Cleaning up the Sent folder (`mailbox_cleanup.py`)
+
+Each Gmail send leaves a copy in the sender's *Sent* folder (2 per recipient per day). `cleanup-sent` moves old copies to Trash over IMAP (`imap.gmail.com:993`), which accepts the same app password as SMTP. It does not touch the two-a-day cap: that state is `deliveries.jsonl`, not the mailbox.
+
+```mermaid
+flowchart TD
+    A["login (IMAP, app password)"] --> B["LIST: find folders by \\Sent and \\Trash attributes"]
+    B --> C["select Sent READ-ONLY"]
+    C --> D["coarse SEARCH: subject contains 'Gold Brief |'<br/>OR header X-Gold-Brief, BEFORE cutoff+1 day"]
+    D --> E["fetch headers with BODY.PEEK<br/>(Subject, From, Date, X-Gold-Brief)"]
+    E --> F{"strict client-side filter<br/>From == GMAIL_USER<br/>subject format OR X-Gold-Brief<br/>Date older than cutoff"}
+    F -->|"fails"| X["never touched"]
+    F -->|"passes"| G{"count over --max?"}
+    G -->|"yes"| H["abort, change nothing"]
+    G -->|"no"| I{"--apply?"}
+    I -->|"no"| J["dry run: print date + subject"]
+    I -->|"yes"| K["UID STORE +X-GM-LABELS (\\Trash)"]
+    K --> L["post-check: still in Sent? then error"]
+```
+
+**Design points**
+
+- **Server search is only a hint.** IMAP `SEARCH HEADER` is a substring match, so the client-side filter is the real gate. A message needs the right sender, our exact subject format (or the `X-Gold-Brief` header added to new emails), and an old enough `Date`. An unparseable date means skipped.
+- **Folders by attribute, not name.** `\Sent` and `\Trash` special-use flags work on localized accounts. Mailbox names are quoted manually because `imaplib` does not.
+- **Move to Trash via `X-GM-LABELS`.** This Gmail extension always means "move to Trash", unlike `\Deleted` + `EXPUNGE`, whose effect depends on the account's IMAP settings and could become permanent.
+- **Safety rails:** dry run by default, `--max` cap (200), read-only select and `BODY.PEEK` while discovering (no flag changes), a post-check that fails loudly if messages remain in *Sent*, and no addresses in output.
+- **Schedule:** `cleanup-sent.yml`, weekly, `contents: read`, Gmail provider only; scheduled runs apply, manual runs preview unless `apply` is ticked.
+
+**Limitations.** The `X-GM-LABELS` and `HEADER X-Gold-Brief ""` behaviour is written from Gmail's documentation and is covered by a fake server in tests, not a real account, so the first run should be a preview. Only the sender's copies are removed. The app password already grants full IMAP access, so this adds no new credential exposure; Trash keeps mistakes recoverable for 30 days.
+
 ---
 
 ## 9. Orchestration: CLI, container, GitHub Actions
@@ -522,6 +553,7 @@ flowchart TD
 | `analytics` | print current prices and period changes | `1` if data is stale |
 | `daily [--slot S] [--dry-run] [--resend-uncertain]` | `scrape`, then `report` (stops if the scrape fails). The right command for local use, because `report` alone never fetches new data | as `scrape` or `report` |
 | `mail-check` | validate the selected provider without sending (Mailjet: SandboxMode; Gmail: SMTP login only) | `1` if any check fails |
+| `cleanup-sent [--older-than-days N] [--apply] [--max M]` | Gmail only: move old report copies from Sent to Trash (preview unless `--apply`, see 8.11) | `1` on login failure, cap exceeded, or failed post-check |
 | `report --slot S [--dry-run] [--resend-uncertain]` | build and send (or write preview to `out/`) | `1` on stale data, missing config, an invalid `EMAIL_TO`, or any recipient's delivery failing (after all recipients were attempted) |
 
 Commands exit non-zero on failure so schedulers and GitHub mark the run red. Logging is configured once; the `httpx` logger is lowered to WARNING because it would otherwise log request URLs, and the graph URL contains the token. This is a deliberate secret-hygiene step.
@@ -609,7 +641,7 @@ The principle: *a missing email is recoverable; a confidently wrong financial em
 
 ### 10.5 Testing strategy
 
-146 tests, all offline and deterministic:
+179 tests, all offline and deterministic:
 
 | Area | What is covered |
 | --- | --- |
@@ -624,6 +656,7 @@ The principle: *a missing email is recoverable; a confidently wrong financial em
 | Sent-record | append and lookup, latest entry wins, persistence across instances, addresses hashed and case-insensitive, truncated or garbage lines tolerated, writes survive a mid-run failure |
 | Daily cap (Gmail) | already-sent skipped without connecting, evening still sends after morning, `uncertain` blocks until `--resend-uncertain`, that flag never overrides `sent`, partial failure then rerun sends only the missing recipient |
 | CLI | per-recipient sends with the campaign name, non-zero exit after attempting everyone, fail-fast on missing or invalid email config, dry run needs no email config, `mail-check` uses sandbox; provider selection (invalid name, per-provider required variables, the other provider's variables ignored), Gmail end-to-end through a fake SMTP server including rerun and `--resend-uncertain`, Gmail `mail-check` logs in only |
+| Sent cleanup | folder discovery by `\Sent`/`\Trash` (localized names, quoted), strict filter (look-alike subjects, other senders, bad dates never touched), retention boundary, header-only match, dry run changes nothing, `--apply` trashes the right UIDs, `--max` refusal, failed post-check raises, login hint, read-only discovery; CLI wiring |
 | Config | `EMAIL_TO` parsing: separators, JSON array, de-duplication, rejection of invalid addresses and bad JSON; `EMAIL_FROM` parsing (with and without a display name); Mailjet settings; provider selection; Gmail `From` must equal `GMAIL_USER`; sent-record path default and override |
 
 Techniques: **dependency injection** (HTTP clients, clocks and sleep functions are parameters), `httpx.MockTransport` for Mailjet and a scripted fake `smtplib.SMTP` (`tests/fake_smtp.py`) for Gmail instead of a mocking library, and fixtures from real, sanitized responses. Not covered by automated tests: a real send through Mailjet (including what a de-duplicated repeat returns) or Gmail, inbox-versus-spam placement, and the visual appearance across email clients. Those need a manual check, and `mail-check` covers credential and sender validation.

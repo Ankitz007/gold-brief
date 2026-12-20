@@ -1,0 +1,51 @@
+name: Cleanup sent emails
+
+# Weekly: move old Gold Brief emails from the Gmail account's Sent folder to Trash
+# (recoverable for 30 days). Only emails this app sent are touched (see ARCHITECTURE.md 8.11).
+# Gmail provider only. GitHub cron is UTC and best-effort: Sunday 05:00 UTC = 10:30 IST.
+on:
+  schedule:
+    - cron: "0 5 * * 0"
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: Actually move them to Trash (unticked = preview only, nothing changes)
+        type: boolean
+        default: false
+      older_than_days:
+        description: Only emails older than this many days
+        type: string
+        default: "7"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cleanup-sent
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    if: ${{ (vars.EMAIL_PROVIDER || 'gmail') == 'gmail' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      EMAIL_PROVIDER: ${{ vars.EMAIL_PROVIDER || 'gmail' }}
+      # Scheduled runs apply; manual runs follow the checkbox (default: preview).
+      APPLY: ${{ github.event_name != 'workflow_dispatch' || inputs.apply }}
+      DAYS: ${{ github.event_name == 'workflow_dispatch' && inputs.older_than_days || '7' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t gold-brief .
+      - name: Move old Gold Brief emails to Trash
+        env:
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+        run: |
+          case "$DAYS" in ''|*[!0-9]*) echo "older_than_days must be a whole number"; exit 1;; esac
+          args="--older-than-days $DAYS"
+          [ "$APPLY" = "true" ] && args="$args --apply"
+          echo "Mode: $([ "$APPLY" = "true" ] && echo APPLY || echo PREVIEW), older than $DAYS day(s)" | tee -a "$GITHUB_STEP_SUMMARY"
+          docker run --rm -e EMAIL_PROVIDER -e GMAIL_USER -e GMAIL_APP_PASSWORD \
+            gold-brief cleanup-sent $args
